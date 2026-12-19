@@ -66,7 +66,7 @@ UART_HandleTypeDef huart1;
 #define FLIGHT_BARO_TRUST_FALLBACK_MS           12000UL
 #define FLIGHT_APOGEE_MIN_ALT_FT10               2000L
 #define FLIGHT_APOGEE_DROP_FT10                    50L
-#define FLIGHT_APOGEE_DESCENT_FT10S                -50L
+#define FLIGHT_APOGEE_DESCENT_FT10S                -25L
 #define FLIGHT_APOGEE_CONFIRM_MS                   300UL
 #define FLIGHT_APOGEE_MIN_AFTER_BARO_TRUST_MS      1000UL
 
@@ -78,7 +78,7 @@ UART_HandleTypeDef huart1;
 #define FLIGHT_MAIN_MIN_AFTER_APOGEE_MS             1000UL
 #define FLIGHT_MAIN_EMERGENCY_DESCENT_FT10S        -2500L
 #define FLIGHT_MAIN_EMERGENCY_CONFIRM_MS             5000UL
-#define FLIGHT_DROGUE_FIRE_DELAY_MS                  1000UL
+#define FLIGHT_DROGUE_FIRE_DELAY_MS                  0UL
 #define FLIGHT_LANDING_VS_ABS_FT10S                 30L
 #define FLIGHT_LANDING_ALT_WINDOW_FT10              100L
 #define FLIGHT_LANDING_ACCEL_MIN_MG                 750UL
@@ -258,6 +258,9 @@ _Static_assert(SDLOG_PREALLOCATED_SIZE % SDLOG_WRITE_CHUNK_SIZE == 0U,
 static uint32_t current_lora_frequency_hz = LORA_DEFAULT_FREQUENCY_HZ;
 static uint32_t actual_lora_frequency_hz = LORA_DEFAULT_FREQUENCY_HZ;
 static uint8_t lora_ok = 0;
+static uint8_t lora_tx_active = 0;
+static uint8_t lora_tx_primary = 0;
+static uint32_t lora_tx_start_ms = 0;
 static uint8_t imu1_ok = 0;
 static uint8_t imu2_ok = 0;
 static uint8_t imu1_who = 0;
@@ -393,6 +396,7 @@ static uint32_t flight_launch_candidate_ms = 0;
 static uint32_t flight_burnout_candidate_ms = 0;
 static uint32_t flight_baro_trust_candidate_ms = 0;
 static uint32_t flight_apogee_candidate_ms = 0;
+static uint32_t apogee_last_sample_ms = 0;
 static uint32_t flight_main_candidate_ms = 0;
 static uint32_t flight_main_emergency_candidate_ms = 0;
 static uint32_t flight_landing_candidate_ms = 0;
@@ -2063,6 +2067,8 @@ static void LORA_RxContinuous(void);
 static uint8_t LORA_Send(uint8_t *data, uint8_t len, uint32_t timeout_ms);
 static uint8_t LORA_ReadPacket(uint8_t *buf, uint8_t max_len);
 static void LORA_ServiceRx(void);
+static void LORA_StartSend(uint8_t *data, uint8_t len, uint8_t primary);
+static void LORA_ServiceTx(void);
 static uint8_t IMU_ReadReg(GPIO_TypeDef *cs_port, uint16_t cs_pin, uint8_t reg);
 static void IMU_WriteReg(GPIO_TypeDef *cs_port, uint16_t cs_pin, uint8_t reg, uint8_t value);
 static void IMU_ReadRegs(GPIO_TypeDef *cs_port, uint16_t cs_pin, uint8_t reg, uint8_t *buf, uint8_t len);
@@ -2785,8 +2791,7 @@ static void Continuity_SendTelemetry(void)
         mach, (unsigned long)display_gps_speed, (unsigned long)display_gps_sacc,
         GPS_SpeedReasonName(reason),
         (unsigned long)(display_gps_seen ? now - display_gps_ms : UINT32_MAX));
-    LORA_Send((uint8_t *)message, (uint8_t)strlen(message), 1000);
-    if (FlightLogic_IsRecovery()) LORA_Sleep(); else LORA_RxContinuous();
+    LORA_StartSend((uint8_t *)message, (uint8_t)strlen(message), 0);
 }
 
 static void FlightOutputs_Safe(void)
@@ -3150,8 +3155,9 @@ static void FlightLogic_ResetBaroAfterHighSpeed(
    baro_raw_vertical_speed_ft10s = 0;
    baro_velocity_sample_sequence++;
    baro_filter_ready = 1;
-   flight_max_alt_ft10 =
-       baro_filtered_alt_ft10;
+   /* Seed from the first trusted raw sample, as Kalman_Reset does. */
+   flight_max_alt_ft10 = baro_alt_ft10;
+   apogee_last_sample_ms = kalman_last_ms;
 }
 static void FlightLogic_Init(
    uint32_t now_ms
@@ -3215,6 +3221,21 @@ static void FlightLogic_Init(
            now_ms
        );
    }
+}
+static uint8_t FlightLogic_TryDrogue(void)
+{
+   if (!flight_apogee_detected || flight_drogue_would_fire) return 0;
+   uint32_t tick = HAL_GetTick();
+#if FLIGHT_DROGUE_FIRE_DELAY_MS > 0
+   if ((uint32_t)(tick - flight_apogee_ms) < FLIGHT_DROGUE_FIRE_DELAY_MS)
+       return 0;
+#endif
+   flight_drogue_would_fire = 1;
+   flight_drogue_fire_would_high_ms = tick;
+   FlightOutputs_TriggerApo(tick);
+   flight_drogue_detect_to_fire_ms = tick - flight_apogee_ms;
+   flight_event_flags |= FLIGHT_FLAG_DROGUE_WOULD_FIRE;
+   return 1;
 }
 static void FlightLogic_Service(
    uint32_t now_ms
@@ -3698,53 +3719,58 @@ static void FlightLogic_Service(
                    }
                }
            }
-           else if (baro_ok)
+           else if (baro_ok && kalman_ready && kalman_baro_trust_seen &&
+                    kalman_last_ms != apogee_last_sample_ms)
            {
+               /* Count new measurements only. Never confirm across a long gap. */
+               if ((uint32_t)(kalman_last_ms - apogee_last_sample_ms) >=
+                   FLIGHT_APOGEE_CONFIRM_MS)
+               {
+                   flight_apogee_candidate_ms = 0;
+               }
+               apogee_last_sample_ms = kalman_last_ms;
                if (
-                   baro_filtered_alt_ft10 >
+                   kalman_altitude_ft10 >
                    flight_max_alt_ft10
                )
                {
                    flight_max_alt_ft10 =
-                       baro_filtered_alt_ft10;
+                       kalman_altitude_ft10;
                }
                if (
-                   (now_ms - flight_baro_trusted_ms) >=
+                   (kalman_last_ms - flight_baro_trusted_ms) >=
                        FLIGHT_APOGEE_MIN_AFTER_BARO_TRUST_MS &&
                    flight_max_alt_ft10 >=
                        FLIGHT_APOGEE_MIN_ALT_FT10 &&
-                   baro_filtered_alt_ft10 <=
+                   kalman_altitude_ft10 <=
                        (flight_max_alt_ft10 -
                         FLIGHT_APOGEE_DROP_FT10) &&
-                   baro_descent_ft10s <=
+                   kalman_vertical_speed_ft10s <=
                        FLIGHT_APOGEE_DESCENT_FT10S
                )
                {
                    if (flight_apogee_candidate_ms == 0)
                    {
                        flight_apogee_candidate_ms =
-                           now_ms;
+                           kalman_last_ms;
                    }
                    if (
-                       (now_ms - flight_apogee_candidate_ms) >=
+                       (kalman_last_ms - flight_apogee_candidate_ms) >=
                        FLIGHT_APOGEE_CONFIRM_MS
                    )
                    {
                        flight_apogee_detected = 1;
-                       flight_apogee_ms = now_ms;
-                       flight_event_flags |=
-                           FLIGHT_FLAG_APOGEE;
-                       FlightLogic_LogEvent(
-                           FLIGHT_EVENT_APOGEE,
-                           flight_apogee_ms
-                       );
-                       /*
-                        * Enter drogue descent immediately after confirmed
-                        * apogee. PA0 remains LOW here. The separate drogue
-                        * event raises PA0 exactly 1.0 second later.
-                        */
-                       flight_state =
-                           FLIGHT_STATE_DROGUE_DESCENT;
+                       flight_apogee_ms = HAL_GetTick();
+                       flight_event_flags |= FLIGHT_FLAG_APOGEE;
+                       /* Issue the command before any event logging I/O. */
+                       uint8_t issued = FlightLogic_TryDrogue();
+                       FlightLogic_LogEvent(FLIGHT_EVENT_APOGEE, flight_apogee_ms);
+                       flight_state = FLIGHT_STATE_DROGUE_DESCENT;
+                       if (issued)
+                       {
+                           FlightLogic_LogEvent(FLIGHT_EVENT_DROGUE_WOULD_FIRE,
+                                                flight_drogue_fire_would_high_ms);
+                       }
                        flight_apogee_candidate_ms = 0;
                    }
                }
@@ -3757,31 +3783,11 @@ static void FlightLogic_Service(
        }
        case FLIGHT_STATE_DROGUE_DESCENT:
        {
-           /*
-            * APO camera indicator:
-            * PA0 goes HIGH 1.0 second after confirmed APOGEE_DETECTED.
-            * FlightOutputs_Service() returns it LOW after 500 ms.
-            */
-           if (
-               !flight_drogue_would_fire &&
-               (now_ms - flight_apogee_ms) >=
-                   FLIGHT_DROGUE_FIRE_DELAY_MS
-           )
+           /* Also handle recovery of a confirmed, unissued command. */
+           if (FlightLogic_TryDrogue())
            {
-               flight_drogue_would_fire = 1;
-               flight_drogue_fire_would_high_ms = HAL_GetTick();
-               FlightOutputs_TriggerApo(
-                   flight_drogue_fire_would_high_ms
-               );
-               flight_drogue_detect_to_fire_ms =
-                   flight_drogue_fire_would_high_ms -
-                   flight_apogee_ms;
-               flight_event_flags |=
-                   FLIGHT_FLAG_DROGUE_WOULD_FIRE;
-               FlightLogic_LogEvent(
-                   FLIGHT_EVENT_DROGUE_WOULD_FIRE,
-                   flight_drogue_fire_would_high_ms
-               );
+               FlightLogic_LogEvent(FLIGHT_EVENT_DROGUE_WOULD_FIRE,
+                                    flight_drogue_fire_would_high_ms);
            }
            /*
             * HARD MAIN-INHIBIT RULE:
@@ -4020,7 +4026,7 @@ static void FlightLogic_Service(
                 * Recovery mode only needs periodic outbound beacons.
                 * Put the RFM95 to sleep between those beacons.
                 */
-               if (lora_ok)
+               if (lora_ok && !lora_tx_active)
                {
                    LORA_Sleep();
                }
@@ -4268,31 +4274,14 @@ int main(void)
    while (1)
    {
        uint32_t now_ms = HAL_GetTick();
-       /*
-        * LoRa command RX gets FIRST priority in the superloop.
-        *
-        * Frequency-change and flash-info commands are checked before
-        * barometer work, SD logging, or W25 black-box logging.
-        */
-       if (lora_ok && !FlightLogic_IsRecovery())
-       {
-           LORA_ServiceRx();
-       }
-       /* During a ground test, prioritize radio, output deadlines and sensing. */
+       /* Ground tests retain their separate command and output service path. */
        if (GroundTest_Active())
        {
+           if (lora_ok) LORA_ServiceRx();
            FlightOutputs_Service(HAL_GetTick());
            if (gt_state != GT_FIRING) Continuity_Service(HAL_GetTick());
            ATLAS_WatchdogKick();
            continue;
-       }
-       /* Leave an RX window for the ground station's telemetry ACK. */
-       if (continuity_tx_pending && lora_ok &&
-           (HAL_GetTick() - continuity_tx_queued_ms) >= 500UL)
-       {
-           continuity_tx_pending = 0;
-           Continuity_SendTelemetry();
-           now_ms = HAL_GetTick();
        }
        Baro_Service(now_ms);
        /*
@@ -4301,11 +4290,27 @@ int main(void)
         * Flight-along camera-indicator logic. The state machine records the
         * same events and drives only the PB0/PA0/PA3 indicator outputs.
         */
+       now_ms = HAL_GetTick();
        FlightLogic_Service(now_ms);
        /* Maintain PB0 ARM and finish any active 500 ms APO/MAIN pulse. */
        FlightOutputs_Service(HAL_GetTick());
        Continuity_Service(now_ms);
-       FlightRecovery_Service(now_ms);
+       FlightRecovery_Service(HAL_GetTick());
+       /* Service radio only after the flight logic and output deadlines. */
+       if (lora_ok) LORA_ServiceTx();
+       if (lora_ok && !FlightLogic_IsRecovery()) LORA_ServiceRx();
+       if (GroundTest_Active())
+       {
+           ATLAS_WatchdogKick();
+           continue;
+       }
+       /* Leave an ACK window measured from TX completion. */
+       if (continuity_tx_pending && lora_ok && !lora_tx_active &&
+           (HAL_GetTick() - continuity_tx_queued_ms) >= 500UL)
+       {
+           continuity_tx_pending = 0;
+           Continuity_SendTelemetry();
+       }
        /*
         * Retry a transient boot-time SD start failure while still on the pad.
         * Once an SD session has started, later in-flight write failures are
@@ -4439,7 +4444,7 @@ int main(void)
            last_gps_poll_ms = now_ms;
            GPS_PollNavPvt();
        }
-       if (!lora_ok &&
+       if (!lora_ok && !(flight_launch_detected && !flight_apogee_detected) &&
            (now_ms - last_lora_retry_ms) >= LORA_RETRY_INTERVAL_MS)
        {
            last_lora_retry_ms = now_ms;
@@ -4484,6 +4489,7 @@ int main(void)
        uint32_t current_telemetry_interval_ms =
            FlightLogic_GetTelemetryInterval(now_ms);
        if (
+           !lora_tx_active &&
            (now_ms - last_telemetry_ms) >=
            current_telemetry_interval_ms
        )
@@ -4627,28 +4633,7 @@ int main(void)
                     ax_s, ay_s, az_s, gx_s, gy_s, gz_s);
            if (lora_ok)
            {
-               if (!LORA_Send((uint8_t *)packet,
-                              (uint8_t)strlen(packet),
-                              1000))
-               {
-                   lora_ok = 0;
-               }
-               else
-               {
-                   if (FlightLogic_IsRecovery())
-                   {
-                       LORA_Sleep();
-                   }
-                   else
-                   {
-                       LORA_RxContinuous();
-                   }
-               }
-           }
-           if (lora_ok)
-           {
-               continuity_tx_pending = 1;
-               continuity_tx_queued_ms = HAL_GetTick();
+               LORA_StartSend((uint8_t *)packet, (uint8_t)strlen(packet), 1);
            }
        }
        USB_DebugStatus();
@@ -6033,9 +6018,8 @@ static void LORA_RxContinuous(void)
    LORA_WriteReg(REG_IRQ_FLAGS, 0xFF);
    LORA_WriteReg(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_RX_CONTINUOUS);
 }
-static uint8_t LORA_Send(uint8_t *data, uint8_t len, uint32_t timeout_ms)
+static void LORA_BeginTx(uint8_t *data, uint8_t len)
 {
-   uint32_t start_ms = HAL_GetTick();
    LORA_Standby();
    LORA_WriteReg(REG_DIO_MAPPING_1, 0x40);
    LORA_WriteReg(REG_IRQ_FLAGS, 0xFF);
@@ -6046,6 +6030,41 @@ static uint8_t LORA_Send(uint8_t *data, uint8_t len, uint32_t timeout_ms)
    }
    LORA_WriteReg(REG_PAYLOAD_LENGTH, len);
    LORA_WriteReg(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_TX);
+}
+static void LORA_StartSend(uint8_t *data, uint8_t len, uint8_t primary)
+{
+   if (lora_tx_active) return;
+   LORA_BeginTx(data, len);
+   lora_tx_start_ms = HAL_GetTick();
+   lora_tx_primary = primary;
+   lora_tx_active = 1;
+}
+static void LORA_ServiceTx(void)
+{
+   if (!lora_tx_active) return;
+   uint8_t done = LORA_ReadReg(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK;
+   if (!done && (HAL_GetTick() - lora_tx_start_ms) < 1000UL) return;
+   lora_tx_active = 0;
+   if (!done)
+   {
+       LORA_Standby();
+       lora_ok = 0;
+       continuity_tx_pending = 0;
+       return;
+   }
+   LORA_WriteReg(REG_IRQ_FLAGS, IRQ_TX_DONE_MASK);
+   if (FlightLogic_IsRecovery()) LORA_Sleep(); else LORA_RxContinuous();
+   if (lora_tx_primary)
+   {
+       continuity_tx_pending = 1;
+       continuity_tx_queued_ms = HAL_GetTick();
+   }
+}
+/* Synchronous replies are reserved for ground operations. */
+static uint8_t LORA_Send(uint8_t *data, uint8_t len, uint32_t timeout_ms)
+{
+   uint32_t start_ms = HAL_GetTick();
+   LORA_BeginTx(data, len);
    while ((HAL_GetTick() - start_ms) < timeout_ms)
    {
        FlightOutputs_Service(HAL_GetTick());
@@ -6087,6 +6106,7 @@ static uint8_t LORA_ReadPacket(uint8_t *buf, uint8_t max_len)
 }
 static void LORA_ServiceRx(void)
 {
+   if (lora_tx_active) return;
    uint8_t buffer[80];
    uint8_t len = LORA_ReadPacket(buffer, sizeof(buffer) - 1);
    if (len == 0)
@@ -6094,7 +6114,7 @@ static void LORA_ServiceRx(void)
        return;
    }
    buffer[len] = '\0';
-   if (GroundTest_Command((const char *)buffer)) return;
+   if (!flight_launch_detected && GroundTest_Command((const char *)buffer)) return;
    /* Keep slow maintenance operations out of an active ground test. */
    if (GroundTest_Active()) return;
    /*
@@ -6115,12 +6135,7 @@ static void LORA_ServiceRx(void)
            (unsigned long)flight_main_deploy_alt_ft,
            FlightLogic_StateName(flight_state)
        );
-       LORA_Send(
-           (uint8_t *)health,
-           (uint8_t)strlen(health),
-           1000
-       );
-       LORA_RxContinuous();
+       LORA_StartSend((uint8_t *)health, (uint8_t)strlen(health), 0);
        return;
    }
    /*
